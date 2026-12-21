@@ -24,6 +24,25 @@ a samostatný Telegram bot, s bazos-strazca ani aukro-strazca nie je prepojený.
 
 Všetky čísla sú v `config.py`.
 
+## Štatistiky (Auto štatistiky)
+
+Bot počas behu zbiera dáta o všetkých sledovaných modeloch na autobazar.eu do 10 000 €:
+kedy auto pribudlo, či zlacnelo a kedy zmizlo. Výsledky posiela **samostatný Telegram bot**
+(`STATS_TOKEN`), nie bot s upozorneniami.
+
+- **Týždenný report** – nedeľa po 19:00: rýchlosť predaja podľa modelu, ako rýchlo miznú lacné
+  autá podľa ceny voči trhu, zlacnenia, mediánové ceny, Bazoš, výhodné autá.
+- **Celkový report** – raz po 30 dňoch zberu.
+- K správe príde aj HTML súbor s podrobnými tabuľkami (ceny podľa ročníka × km).
+- Ručne: `python auto_strazca.py report` (týždenný) alebo `python auto_strazca.py report mesiac`.
+
+„Predané“ = inzerát zmizol a do 10 dní sa neobjavil znova (rovnaký model, rok, ±3 000 km).
+Rýchlosť predaja sa počíta len z áut, ktoré pribudli až počas sledovania.
+
+**Upozornenia** na výhodné autá sú predvolene vypnuté (režim zberu dát). Bot si ich ukladá
+a v reporte ukáže, čo by poslal a ako rýchlo to zmizlo. Zapnutie: do `~/.auto_env` pridaj
+`export AUTO_ALERTS=1` a reštartuj run.sh.
+
 ## Inštalácia v Termuxe
 
 1. Na GitHube si založ nový repozitár **auto-strazca** a nahraj doň tieto súbory.
@@ -38,6 +57,7 @@ pip install requests beautifulsoup4
 git clone https://github.com/redblacck4-code/auto-strazca.git ~/auto-strazca
 echo "export TELEGRAM_TOKEN='TVOJ_TOKEN'" > ~/.auto_env
 echo "export TELEGRAM_CHAT_ID='5418336076'" >> ~/.auto_env
+echo "export STATS_TOKEN='TOKEN_BOTA_NA_STATISTIKY'" >> ~/.auto_env
 chmod +x ~/auto-strazca/run.sh
 ```
 

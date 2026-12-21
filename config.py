@@ -6,6 +6,17 @@ import os
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 
+# Upozornenia na výhodné autá: 0 = len zbiera dáta (štatistiky), 1 = posiela upozornenia.
+# Zapína sa v ~/.auto_env riadkom: export AUTO_ALERTS=1
+ALERTS_ON = os.environ.get("AUTO_ALERTS", "0") == "1"
+
+# Telegram bot na štatistiky (samostatný chat)
+STATS_TOKEN = os.environ.get("STATS_TOKEN", "")
+STATS_CHAT_ID = os.environ.get("STATS_CHAT_ID", "") or TELEGRAM_CHAT_ID
+STATS_WEEKDAY = 6        # 6 = nedeľa
+STATS_HOUR = 19          # týždenný report po 19:00
+STATS_MONTH_DAYS = 30    # celkový report po 30 dňoch zberu
+
 # --- Čo kupujeme -------------------------------------------------------------
 BUY_MIN = 800            # € – lacnejšie bývajú len diely / podvody / splátky
 BUY_MAX = 6000           # € – rozpočet na jedno auto
@@ -150,7 +161,7 @@ BAZOS_PSC = "97101"      # stred hľadania na Bazoši (Prievidza)
 BAZOS_RADIUS = 200       # km – zvyšok dofiltruje PSČ
 BAZOS_PAGES = 2          # koľko strán (po 40) na značku pri každom behu
 DETAIL_LIMIT = 30        # max. otvorených detailov za jeden beh
-MARKET_SEFS_PER_RUN = 3  # koľko modelov z trhu obnoviť pri každom behu
-MARKET_PAGES = 20        # max. strán (po 20) na model pri obnove trhu
+MARKET_SEFS_PER_RUN = 2  # koľko modelov z trhu obnoviť pri každom behu
+MARKET_PAGES = 30        # max. strán (po 20) na model pri obnove trhu
 MARKET_PRICE_MAX = 10000 # do akej ceny sťahujeme porovnávacie autá
 MAX_ALERTS_PER_RUN = 12

@@ -77,7 +77,30 @@ def db():
     CREATE INDEX IF NOT EXISTS market_grp ON market(grp, fuel, year);
     CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY, value TEXT);
     """)
+    migrate(con)
     return con
+
+
+MARKET_EXTRA = {
+    "sef": "TEXT", "title": "TEXT", "url": "TEXT", "kraj": "TEXT", "private": "INTEGER",
+    "first_seen": "TEXT", "first_price": "INTEGER", "min_price": "INTEGER",
+    "price_drops": "INTEGER DEFAULT 0", "first_drop_at": "TEXT", "gone_at": "TEXT",
+    "preexisting": "INTEGER DEFAULT 1", "ratio": "REAL",
+}
+LISTINGS_EXTRA = {"gone_at": "TEXT", "last_check": "TEXT"}
+
+
+def migrate(con):
+    """Doplní stĺpce pre štatistiky do starších databáz (nič nemaže)."""
+    for table, cols in (("market", MARKET_EXTRA), ("listings", LISTINGS_EXTRA)):
+        have = {r[1] for r in con.execute(f"PRAGMA table_info({table})")}
+        for c, t in cols.items():
+            if c not in have:
+                con.execute(f"ALTER TABLE {table} ADD COLUMN {c} {t}")
+    con.execute("CREATE INDEX IF NOT EXISTS market_sef ON market(sef, gone_at)")
+    if kv_get(con, "stats_start") is None:
+        kv_set(con, "stats_start", now_iso())
+    con.commit()
 
 
 def kv_get(con, k, default=None):
@@ -128,7 +151,7 @@ def get(url, delay):
     time.sleep(random.uniform(*delay))
     for attempt in range(2):
         try:
-            r = S.get(url, timeout=30)
+            r = S.get(url, timeout=30, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"} if "bazos.sk" in url else None)
             if r.status_code == 200:
                 return r.text
             if r.status_code in (403, 429):
@@ -390,11 +413,39 @@ def market_value(con, grp, year, km, fuel, gearbox, kw, exclude_id=None):
     return None, 0
 
 
-def save_market(con, rec_id, grp, year, km, kw, fuel, gearbox, price, dealer):
-    if not (grp and year and km and fuel and price):
+def save_market(con, car, sef=None):
+    """Uloží / aktualizuje auto z autobazar.eu a sleduje jeho život (zlacnenia, zmiznutie)."""
+    if not (car["grp"] and car["year"] and car["km"] and car["fuel"] and car["price"]):
         return
-    con.execute("INSERT OR REPLACE INTO market VALUES(?,?,?,?,?,?,?,?,?,?)",
-                (rec_id, grp, year, km, kw, fuel, gearbox, price, int(dealer), now_iso()))
+    now = now_iso()
+    dealer = int(not car["private"])
+    row = con.execute("SELECT price, min_price, gone_at, sef FROM market WHERE id=?",
+                      (car["id"],)).fetchone()
+    if row is None:
+        pre = 0 if (sef and kv_get(con, "sweep_done_" + sef)) else 1
+        ratio = None
+        if not pre:
+            med, _ = market_value(con, car["grp"], car["year"], car["km"], car["fuel"],
+                                  car["gearbox"], car.get("kw"), exclude_id=car["id"])
+            ratio = round(car["price"] / med, 3) if med else None
+        con.execute(
+            "INSERT INTO market(id, grp, year, km, kw, fuel, gearbox, price, dealer, last_seen, "
+            "sef, title, url, kraj, private, first_seen, first_price, min_price, price_drops, "
+            "preexisting, ratio) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?)",
+            (car["id"], car["grp"], car["year"], car["km"], car.get("kw"), car["fuel"],
+             car["gearbox"], car["price"], dealer, now, sef, car["title"][:120], car["url"],
+             car["kraj"], int(car["private"]), now, car["price"], car["price"], pre, ratio))
+        return
+    price = car["price"]
+    drop = row["price"] is not None and price < row["price"]
+    con.execute(
+        "UPDATE market SET price=?, dealer=?, last_seen=?, gone_at=NULL, kraj=?, private=?, "
+        "title=?, url=?, sef=COALESCE(sef, ?), min_price=MIN(COALESCE(min_price, ?), ?), "
+        "price_drops=COALESCE(price_drops,0)+?, "
+        "first_drop_at=CASE WHEN ? AND first_drop_at IS NULL THEN ? ELSE first_drop_at END "
+        "WHERE id=?",
+        (price, dealer, now, car["kraj"], int(car["private"]), car["title"][:120], car["url"],
+         sef, price, price, int(drop), int(drop), now, car["id"]))
 
 
 # ============================================================================
@@ -502,7 +553,9 @@ def handle_candidate(con, car, alerts, stats):
         con.execute("UPDATE listings SET price=?, last_seen=?, status=?, note=? WHERE id=?",
                     (car["price"], now_iso(), status, why, car["id"]))
     else:
-        con.execute("INSERT INTO listings VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        con.execute("INSERT INTO listings(id, src, grp, title, url, price, first_price, year, km, kw, "
+                    "fuel, gearbox, kraj, place, user_id, private, status, note, first_seen, last_seen, "
+                    "alerted_profit, fingerprint) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (car["id"], car["src"], car["grp"], car["title"], car["url"], car["price"],
                      car["price"], car["year"], car["km"], car.get("kw"), car["fuel"],
                      car["gearbox"], car["kraj"], car.get("place"), car.get("user_id"),
@@ -585,13 +638,12 @@ def eu_url(brand, model, market=False, page=1):
     return f"{EU}/vysledky/osobne-vozidla/{brand}/{model}/?{q}"
 
 
-def eu_store_market(con, car):
+def eu_store_market(con, car, sef=None):
     if car["kraj"] is None or VARIANT_RE.search(norm(car["title"])):
         return
     if EXCLUDE_RE.search(norm(car["title"])):
         return
-    save_market(con, car["id"], car["grp"], car["year"], car["km"], car["kw"], car["fuel"],
-                car["gearbox"], car["price"], dealer=not car["private"])
+    save_market(con, car, sef)
 
 
 def user_ad_count(con, user_id):
@@ -610,7 +662,7 @@ def eu_scan(con, alerts, stats, detail_budget):
             for rec in eu_records(p):
                 car = eu_car(rec, grp)
                 sellers[car["subj"]] = sellers.get(car["subj"], 0) + 1
-                eu_store_market(con, car)
+                eu_store_market(con, car, f"{brand}/{model}")
                 # rýchle predbežné hodnotenie bez detailu
                 row = con.execute("SELECT price, status FROM listings WHERE id=?", (car["id"],)).fetchone()
                 if row and row["price"] == car["price"]:
@@ -638,17 +690,34 @@ def market_refresh(con, sefs_limit=None):
     todo = [all_sefs[(cursor + i) % len(all_sefs)] for i in range(min(n, len(all_sefs)))]
     total = 0
     for grp, b, m in todo:
+        sef = f"{b}/{m}"
+        sweep_start = now_iso()
+        complete = False
         for page in range(1, C.MARKET_PAGES + 1):
             p = eu_page(eu_url(b, m, market=True, page=page))
+            if p is None:
+                break
             recs = eu_records(p)
             for rec in recs:
-                eu_store_market(con, eu_car(rec, grp))
+                eu_store_market(con, eu_car(rec, grp), sef)
             total += len(recs)
             con.commit()
             max_page = (p or {}).get("maxPage") or 1
             if len(recs) < 20 or page >= max_page:
+                complete = True
                 break
-        log(f"trh: {grp} / {m} hotovo")
+        if complete:
+            # čo sme pri úplnom prechode nevideli, zmizlo (predané / zmazané)
+            gone = con.execute(
+                "UPDATE market SET gone_at=? WHERE sef=? AND gone_at IS NULL AND last_seen < ?",
+                (sweep_start, sef, sweep_start)).rowcount
+            con.execute("UPDATE listings SET gone_at=? WHERE id IN (SELECT id FROM market "
+                        "WHERE sef=? AND gone_at=?) AND gone_at IS NULL", (sweep_start, sef, sweep_start))
+            kv_set(con, "sweep_done_" + sef, sweep_start)
+            con.commit()
+            log(f"trh: {grp} / {m} hotovo, zmizlo {gone}")
+        else:
+            log(f"trh: {grp} / {m} neúplné (limit strán) – zmiznuté nepočítam")
     kv_set(con, "market_cursor", (cursor + len(todo)) % len(all_sefs))
     con.commit()
     return total
@@ -781,6 +850,37 @@ def bazos_scan(con, alerts, stats, detail_budget):
 # ============================================================================
 # Hlavné behy
 # ============================================================================
+def check_deals(con):
+    """Výhodné autá (aj neposlané) kontrolujeme, kedy zmiznú – kvôli štatistikám."""
+    cutoff = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+    rows = con.execute(
+        "SELECT id, src, url FROM listings WHERE alerted_profit IS NOT NULL AND gone_at IS NULL "
+        "AND first_seen >= ? AND (last_check IS NULL OR last_check < ?) ORDER BY last_check LIMIT 12",
+        ((datetime.now(timezone.utc) - timedelta(days=21)).isoformat(), cutoff)).fetchall()
+    for r in rows:
+        delay = C.EU_DELAY if r["src"] == "eu" else C.BAZOS_DELAY
+        time.sleep(random.uniform(*delay))
+        try:
+            hdr = ({"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                                  "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"}
+                   if r["src"] == "bazos" else None)
+            resp = S.get(r["url"], timeout=30, headers=hdr)
+        except requests.RequestException:
+            continue
+        if resp.status_code in (403, 429):
+            raise Blocked(f"{resp.status_code} {r['url']}")
+        if r["src"] == "eu":
+            alive = resp.status_code == 200 and '"advertisement":{' in resp.text
+        else:
+            alive = resp.status_code == 200 and "popisdetail" in resp.text
+        if alive:
+            con.execute("UPDATE listings SET last_check=? WHERE id=?", (now_iso(), r["id"]))
+        else:
+            con.execute("UPDATE listings SET gone_at=?, last_check=? WHERE id=?",
+                        (now_iso(), now_iso(), r["id"]))
+    con.commit()
+
+
 def heartbeat(con):
     """Raz denne po 20:00 krátka správa, že bot beží."""
     now = datetime.now()
@@ -794,7 +894,8 @@ def heartbeat(con):
                         (since,)).fetchone()[0]
     market = con.execute("SELECT count(*) FROM market").fetchone()[0]
     per_src = ", ".join(f"{'Autobazar.eu' if r['src'] == 'eu' else 'Bazoš'} {r['c']}" for r in new) or "0"
-    tg(f"✅ Auto strážca beží. Za 24 h nových inzerátov: {per_src}; "
+    mode = "" if C.ALERTS_ON else " (režim zberu dát – upozornenia vypnuté)"
+    tg(f"✅ Auto strážca beží{mode}. Za 24 h nových inzerátov: {per_src}; "
        f"výhodných: {deals}. Trh v databáze: {market} áut.", preview=False)
     kv_set(con, "heartbeat", today)
     con.commit()
@@ -824,13 +925,25 @@ def run():
     except Blocked as e:
         log("obnova trhu zablokovaná:", e)
 
+    try:
+        check_deals(con)
+    except Blocked as e:
+        log("kontrola výhodných zablokovaná:", e)
     heartbeat(con)
     alerts.sort(key=lambda x: -x[0])
-    for _, text in alerts[:C.MAX_ALERTS_PER_RUN]:
-        tg(text)
-        time.sleep(1)
-    if len(alerts) > C.MAX_ALERTS_PER_RUN:
-        tg(f"… a ďalších {len(alerts) - C.MAX_ALERTS_PER_RUN} výhodných áut (menší zisk).", preview=False)
+    if C.ALERTS_ON:
+        for _, text in alerts[:C.MAX_ALERTS_PER_RUN]:
+            tg(text)
+            time.sleep(1)
+        if len(alerts) > C.MAX_ALERTS_PER_RUN:
+            tg(f"… a ďalších {len(alerts) - C.MAX_ALERTS_PER_RUN} výhodných áut (menší zisk).", preview=False)
+    elif alerts:
+        log(f"režim zberu dát: {len(alerts)} výhodných áut uložených bez upozornenia")
+    try:
+        import stats as stats_mod
+        stats_mod.maybe_report(con)
+    except Exception as e:      # report nesmie zhodiť zber dát
+        log("chyba reportu:", repr(e))
     # upratovanie
     old = (datetime.now(timezone.utc) - timedelta(days=90)).isoformat()
     con.execute("DELETE FROM listings WHERE last_seen < ?", (old,))
@@ -887,6 +1000,9 @@ if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "run"
     if cmd == "market":
         run_market()
+    elif cmd == "report":
+        import stats
+        stats.send_report(db(), monthly=len(sys.argv) > 2 and sys.argv[2] == "mesiac", force=True)
     elif cmd == "test":
         run_test()
     else:
