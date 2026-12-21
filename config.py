@@ -165,3 +165,4 @@ MARKET_SEFS_PER_RUN = 2  # koľko modelov z trhu obnoviť pri každom behu
 MARKET_PAGES = 30        # max. strán (po 20) na model pri obnove trhu
 MARKET_PRICE_MAX = 10000 # do akej ceny sťahujeme porovnávacie autá
 MAX_ALERTS_PER_RUN = 12
+BLOCK_PAUSE_MIN = 60     # po zablokovaní necháme stránku na pokoji (minúty)

@@ -98,6 +98,13 @@ def migrate(con):
             if c not in have:
                 con.execute(f"ALTER TABLE {table} ADD COLUMN {c} {t}")
     con.execute("CREATE INDEX IF NOT EXISTS market_sef ON market(sef, gone_at)")
+    con.execute("UPDATE market SET private = 1 - dealer WHERE private IS NULL")
+    if kv_get(con, "reset_v2") is None:
+        # staršia verzia ukladala 'podobné inzeráty' iných modelov – dáta trhu začneme odznova
+        con.execute("DELETE FROM market")
+        con.execute("DELETE FROM listings WHERE src='eu'")
+        con.execute("DELETE FROM kv WHERE key LIKE 'sweep_done_%' OR key IN ('market_cursor', 'stats_start')")
+        kv_set(con, "reset_v2", now_iso())
     if kv_get(con, "stats_start") is None:
         kv_set(con, "stats_start", now_iso())
     con.commit()
@@ -129,6 +136,55 @@ def tg(text, preview=True):
             log("Telegram chyba", r.status_code, r.text[:200])
     except Exception as e:
         log("Telegram výnimka", e)
+
+
+SITE_NAMES = {"eu": "autobazar.eu", "bazos": "Bazoš"}
+
+
+def notify_all(text):
+    """Dôležité varovania idú do oboch botov (strážca aj štatistiky)."""
+    tg(text, preview=False)
+    try:
+        import stats as stats_mod
+        if C.STATS_TOKEN:
+            stats_mod.tg_send(text)
+    except Exception as e:
+        log("štatistiky – varovanie neodoslané:", e)
+
+
+def site_paused(con, site):
+    until = kv_get(con, f"pause_{site}")
+    return bool(until) and datetime.fromisoformat(until) > datetime.now(timezone.utc)
+
+
+def site_fail(con, site, reason):
+    """Poistka: stránka blokuje alebo nevracia dáta → správa hneď, potom každých 6 h,
+    a 1 hodinu ju necháme na pokoji, aby sa blok neprehlboval."""
+    t = datetime.now(timezone.utc)
+    since = kv_get(con, f"down_since_{site}")
+    if not since:
+        kv_set(con, f"down_since_{site}", t.isoformat())
+        since = t.isoformat()
+    kv_set(con, f"pause_{site}", (t + timedelta(minutes=C.BLOCK_PAUSE_MIN)).isoformat())
+    last = kv_get(con, f"down_warn_{site}")
+    if not last or datetime.fromisoformat(last) < t - timedelta(hours=6):
+        kv_set(con, f"down_warn_{site}", t.isoformat())
+        hours = (t - datetime.fromisoformat(since)).total_seconds() / 3600
+        notify_all(f"🚨 <b>Auto strážca – {SITE_NAMES[site]} nefunguje</b>\n"
+                   f"Dôvod: {esc(reason)}\n"
+                   f"Problém trvá {hours:.0f} h. Bot teraz {C.BLOCK_PAUSE_MIN} min počká a skúsi to znova. "
+                   f"Keď sa to obnoví, dám vedieť.")
+    con.commit()
+
+
+def site_ok(con, site):
+    since = kv_get(con, f"down_since_{site}")
+    if since:
+        hours = (datetime.now(timezone.utc) - datetime.fromisoformat(since)).total_seconds() / 3600
+        notify_all(f"✅ <b>{SITE_NAMES[site]} opäť funguje</b> (výpadok {hours:.1f} h).")
+        con.execute("DELETE FROM kv WHERE key IN (?, ?, ?)",
+                    (f"down_since_{site}", f"down_warn_{site}", f"pause_{site}"))
+        con.commit()
 
 
 def warn_once(con, key, text, hours=6):
@@ -595,9 +651,21 @@ def eu_page(url):
     return p
 
 
-def eu_records(p):
+def slug(v):
+    return re.sub(r"\s+", "-", norm(v or "").strip())
+
+
+def eu_records(p, model=None):
+    """Vráti (autá daného modelu, počet záznamov na stránke).
+    Keď autobazar.eu nič nenájde, doplní 'podobné inzeráty' iných modelov – tie zahodíme."""
     sr = (p or {}).get("searchRecords") or {}
-    return sr.get("data") or []
+    data = sr.get("data") or []
+    if sr.get("foundedSimilarAdv") or sr.get("total") == 0:
+        return [], 0
+    if model:
+        data = [r for r in data if slug(r.get("carModelValue")) == model] if any(
+            "carModelValue" in r for r in data) else data
+    return data, len(sr.get("data") or [])
 
 
 def eu_car(rec, grp):
@@ -654,12 +722,14 @@ def user_ad_count(con, user_id):
                        (user_id, since)).fetchone()[0]
 
 
-def eu_scan(con, alerts, stats, detail_budget):
+def eu_scan(con, alerts, stats, detail_budget, guard):
     sellers = {}
     for grp, cfg in C.MODELS.items():
         for brand, model in cfg["eu"]:
             p = eu_page(eu_url(brand, model))
-            for rec in eu_records(p):
+            recs, raw = eu_records(p, model)
+            guard["eu_raw"] += raw
+            for rec in recs:
                 car = eu_car(rec, grp)
                 sellers[car["subj"]] = sellers.get(car["subj"], 0) + 1
                 eu_store_market(con, car, f"{brand}/{model}")
@@ -697,13 +767,13 @@ def market_refresh(con, sefs_limit=None):
             p = eu_page(eu_url(b, m, market=True, page=page))
             if p is None:
                 break
-            recs = eu_records(p)
+            recs, raw = eu_records(p, m)
             for rec in recs:
                 eu_store_market(con, eu_car(rec, grp), sef)
             total += len(recs)
             con.commit()
             max_page = (p or {}).get("maxPage") or 1
-            if len(recs) < 20 or page >= max_page:
+            if raw < 20 or page >= max_page:
                 complete = True
                 break
         if complete:
@@ -785,12 +855,13 @@ def bazos_detail_text(url):
     return d.get_text(" ", strip=True) if d else ""
 
 
-def bazos_scan(con, alerts, stats, detail_budget):
+def bazos_scan(con, alerts, stats, detail_budget, guard):
     seen_users = {}
     items = []
     for cat in BAZOS_GROUPS:
         for page in range(C.BAZOS_PAGES):
             ads = bazos_list(cat, page * 40)
+            guard["bazos_raw"] += len(ads)
             for ad in ads:
                 ad["cat"] = cat
                 items.append(ad)
@@ -910,25 +981,43 @@ def run():
         warn_once(con, "market_empty",
                   f"Databáza trhových cien má len {market_size} áut – pusti raz "
                   f"<code>python auto_strazca.py market</code>.", hours=24)
-    try:
-        eu_scan(con, alerts, stats, detail_budget)
-    except Blocked as e:
-        log("autobazar.eu blokuje:", e)
-        warn_once(con, "eu_blocked", f"autobazar.eu blokuje požiadavky: {esc(str(e))}")
-    try:
-        bazos_scan(con, alerts, stats, detail_budget)
-    except Blocked as e:
-        log("Bazoš blokuje:", e)
-        warn_once(con, "bazos_blocked", f"Bazoš blokuje požiadavky: {esc(str(e))}")
-    try:
-        market_refresh(con, C.MARKET_SEFS_PER_RUN)
-    except Blocked as e:
-        log("obnova trhu zablokovaná:", e)
-
-    try:
-        check_deals(con)
-    except Blocked as e:
-        log("kontrola výhodných zablokovaná:", e)
+    guard = {"eu_raw": 0, "bazos_raw": 0}
+    eu_ok = False
+    if site_paused(con, "eu"):
+        log("autobazar.eu – pauza po zablokovaní, preskakujem")
+    else:
+        try:
+            eu_scan(con, alerts, stats, detail_budget, guard)
+            if guard["eu_raw"] == 0:
+                site_fail(con, "eu", "vracia 0 inzerátov pri všetkých modeloch (blok alebo zmena stránky)")
+            else:
+                eu_ok = True
+                site_ok(con, "eu")
+        except Blocked as e:
+            log("autobazar.eu blokuje:", e)
+            site_fail(con, "eu", str(e))
+    if site_paused(con, "bazos"):
+        log("Bazoš – pauza po zablokovaní, preskakujem")
+    else:
+        try:
+            bazos_scan(con, alerts, stats, detail_budget, guard)
+            if guard["bazos_raw"] == 0:
+                site_fail(con, "bazos", "vracia 0 inzerátov (blok alebo zmena stránky)")
+            else:
+                site_ok(con, "bazos")
+        except Blocked as e:
+            log("Bazoš blokuje:", e)
+            site_fail(con, "bazos", str(e))
+    if eu_ok:
+        try:
+            market_refresh(con, C.MARKET_SEFS_PER_RUN)
+        except Blocked as e:
+            log("obnova trhu zablokovaná:", e)
+            site_fail(con, "eu", str(e))
+        try:
+            check_deals(con)
+        except Blocked as e:
+            log("kontrola výhodných zablokovaná:", e)
     heartbeat(con)
     alerts.sort(key=lambda x: -x[0])
     if C.ALERTS_ON:
@@ -970,7 +1059,7 @@ def run_test():
     lines = ["🔧 <b>Auto strážca – test</b>"]
     try:
         p = eu_page(eu_url("skoda", "octavia-combi"))
-        recs = eu_records(p)
+        recs, _ = eu_records(p, "octavia-combi")
         types = {}
         for r in recs:
             types[r.get("userSubjectType")] = types.get(r.get("userSubjectType"), 0) + 1
@@ -1006,4 +1095,13 @@ if __name__ == "__main__":
     elif cmd == "test":
         run_test()
     else:
-        run()
+        try:
+            run()
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            try:
+                warn_once(db(), "crash", f"Beh spadol: <code>{esc(repr(e))[:300]}</code>\n"
+                          f"Bot to skúsi znova o 15 min. Ak to príde opakovane, pošli mi log.")
+            except Exception:
+                pass

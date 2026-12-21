@@ -296,19 +296,19 @@ def build(con, monthly=False):
 
     sp = speed_table(rows, private=True)
     if sp:
-        lines = [f"{'model':15}{'nové':>5}{'≤3d':>7}{'≤7d':>7}{'medián':>8}"]
+        lines = [f"{'model':10}{'nové':>5}{'≤3d':>6}{'≤7d':>6}{'dní':>6}"]
         for x in sp:
-            lines.append(f"{x['grp'][:15]:15}{x['n']:>5}{pct(*x['p3']):>7}{pct(*x['p7']):>7}"
-                         f"{num(x['med_days']) + ' d':>8}")
+            lines.append(f"{short(x['grp'])[:10]:10}{x['n']:>5}{pct(*x['p3']):>6}{pct(*x['p7']):>6}"
+                         f"{num(x['med_days']):>6}")
         msg.append("<b>⏱ Rýchlosť predaja – súkromníci</b>\n"
                    "<i>% áut predaných do 3 / 7 dní od pridania, medián dní do predaja</i>\n"
                    "<pre>" + "\n".join(lines) + "</pre>")
 
     dtb = discount_table(rows)
     if any(x["n"] for x in dtb):
-        lines = [f"{'cena vs trh':12}{'áut':>5}{'≤1d':>6}{'≤3d':>6}{'≤7d':>6}"]
+        lines = [f"{'vs trh':10}{'áut':>5}{'≤1d':>6}{'≤3d':>6}{'≤7d':>6}"]
         for x in dtb:
-            lines.append(f"{x['name']:12}{x['n']:>5}{pct(*x['p1']):>6}{pct(*x['p3']):>6}{pct(*x['p7']):>6}")
+            lines.append(f"{x['name']:10}{x['n']:>5}{pct(*x['p1']):>6}{pct(*x['p3']):>6}{pct(*x['p7']):>6}")
         msg.append("<b>💸 Lacné autá – ako rýchlo zmiznú</b>\n"
                    "<i>cena pri pridaní voči mediánu podobných áut</i>\n"
                    "<pre>" + "\n".join(lines) + "</pre>")
@@ -336,11 +336,11 @@ def build(con, monthly=False):
 
     mp = [x for x in model_prices(rows, t - timedelta(days=14)) if x["n"]]
     if mp:
-        lines = [f"{'model':15}{'súkr.':>8}{'všetci':>8}{'rok':>5}{'km':>6}"]
+        lines = [f"{'model':10}{'súkr.':>7}{'všetci':>7}{'rok':>5}{'km':>5}"]
         for x in mp:
-            lines.append(f"{x['grp'][:15]:15}{eur(x['med_priv']).replace(' €', ''):>8}"
-                         f"{eur(x['med_all']).replace(' €', ''):>8}{num(x['med_year'], 0):>5}"
-                         f"{(str(round(x['med_km'] / 1000)) + 'k') if x['med_km'] else '–':>6}")
+            lines.append(f"{short(x['grp'])[:10]:10}{eur(x['med_priv']).replace(' €', ''):>7}"
+                         f"{eur(x['med_all']).replace(' €', ''):>7}{num(x['med_year'], 0):>5}"
+                         f"{(str(round(x['med_km'] / 1000)) + 'k') if x['med_km'] else '–':>5}")
         msg.append("<b>💶 Mediánové ceny (€, posledných 14 dní)</b>\n<pre>" + "\n".join(lines) + "</pre>")
 
     bz = bazos_summary(con, since)
@@ -357,6 +357,11 @@ def build(con, monthly=False):
 
     html = build_html(rows, t, since, monthly, sp, dtb, dr, vd, bz)
     return "\n\n".join(msg), html
+
+
+def short(grp):
+    """Krátky názov modelu do úzkych tabuliek na mobile."""
+    return grp if grp.startswith("Mazda") else grp.split(" ", 1)[1]
 
 
 def esc(s):
