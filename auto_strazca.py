@@ -62,7 +62,7 @@ def now_iso():
 # Databáza
 # ============================================================================
 def db():
-    con = sqlite3.connect(DB_PATH)
+    con = sqlite3.connect(DB_PATH, timeout=120)
     con.row_factory = sqlite3.Row
     con.executescript("""
     CREATE TABLE IF NOT EXISTS listings(
@@ -1085,8 +1085,25 @@ def run_test():
     tg(text, preview=False)
 
 
+def single_instance(wait):
+    """Zabráni dvom behom naraz (inak 'database is locked').
+    Bežný beh: ak iný ešte beží, preskočí sa. Ručné príkazy počkajú."""
+    import fcntl
+    f = open(os.path.join(BASE, "auto.lock"), "w")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        if not wait:
+            log("predchádzajúci beh ešte nedobehol – tento preskakujem")
+            sys.exit(0)
+        log("čakám, kým dobehne práve bežiaci beh bota…")
+        fcntl.flock(f, fcntl.LOCK_EX)
+    return f
+
+
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "run"
+    _lock = single_instance(wait=cmd != "run")
     if cmd == "market":
         run_market()
     elif cmd == "report":
